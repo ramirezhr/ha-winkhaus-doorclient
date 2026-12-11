@@ -2,9 +2,10 @@
 
 Where this integration is heading, and what it deliberately will not do.
 
-Current release: **2.7.0**
-In development: **3.0.0** - the protocol work described below. There will be
-no 2.7.1; what was staged for it is part of the 3.0.0 line.
+Current release: **3.0.0**, released 11 December 2026 - the protocol work
+described below, in continuous use on the maintainer's own lock since
+20 November. It replaces 2.7.0, and there will be no 2.7.1: what was staged
+for that is part of the 3.0.0 line.
 
 ---
 
@@ -15,11 +16,30 @@ forty-six of the forty-seven rules of the Home Assistant quality scale and
 records the one exception with its reasoning; `quality_scale.yaml` has the
 detail.
 
+**The WebSocket is the primary transport.** Reads go over the connection the
+integration already holds open, and HTTPS is kept as a genuine failsafe rather
+than a vestige; polling mode is untouched and reaches no socket at all. Not
+WSS: the lock refuses a WebSocket upgrade on port 443, measured on
+19 November 2026, so the socket is plain `ws://` on port 80 and the X25519 and
+AES-CCM layer inside it is the only protection there can be.
+
+Two measurements decided the shape of it. The lock answers strictly in order,
+so a response can be matched to its request without an identifier - four
+requests open at once, answers between 94 and 1893 bytes, not a single
+overtake. And it interleaves unsolicited state pushes with the fragments of a
+reply, which is why reassembly keeps one buffer per packet type. What follows
+is one request in flight at a time rather than pipelining, which costs nothing
+measurable because the lock serialises its own work anyway; a per-request
+timeout generous enough for `scan`, which takes over five seconds; and a
+reconnect when that timeout fires, since a late answer would otherwise be
+attributed to the next request and nothing but a fresh handshake can
+resynchronise the order.
+
 **Structure.** Runtime data lives on the config entry, the coordinators are
 classes in `coordinator.py`, and a shared base in `entity.py` handles the
 identity wiring every platform used to repeat.
 
-**Tests.** 444 of them, 98% coverage, `api.py` and `coordinator.py` at 100%.
+**Tests.** 467 of them, 98% coverage, `api.py` and `coordinator.py` at 100%.
 The listener tests
 build genuine AES-CCM frames and the handshake tests perform a real X25519
 exchange against a simulated lock, so they check agreement with a
@@ -31,32 +51,9 @@ thread except building the SSL context, which reads from disk and has to.
 
 ## Open
 
-**3.0.0: the WebSocket becomes the primary transport.** Reads go over the
-socket as well, with HTTPS kept as a genuine failsafe rather than a vestige.
-Not WSS: the lock refuses a WebSocket upgrade on port 443, measured on
-19 November 2026, so the socket is plain `ws://` on port 80 and the X25519
-and AES-CCM layer inside it is the only protection there can be. The
-protocol groundwork is measured rather than assumed: frame header,
-fragmentation in both directions, counters, ordering, timing, and which
-endpoints answer over the socket.
-
-Two findings decide the shape of it. The lock answers strictly in order, so a
-response can be matched to its request without an identifier - measured with
-four requests open at once and answers between 94 and 1893 bytes, without a
-single overtake. And it interleaves unsolicited state pushes with the
-fragments of a reply, which is why reassembly keeps one buffer per packet
-type since 2.7.1.
-
-The design that follows: one request in flight at a time rather than
-pipelining, which costs nothing measurable because the lock serialises its
-own work anyway; a per-request timeout generous enough for `scan`, which
-takes over five seconds; and a reconnect when that timeout fires, since a
-late answer would otherwise be attributed to the next request and nothing but
-a fresh handshake can resynchronise the order.
-
-Beyond that, ideas are welcome as issues - particularly from anyone running an
-EAV4+ or a battery-powered model, since neither has been tested by the
-author.
+The 3.0.0 line is complete, and what comes after it is not decided. Ideas are
+welcome as issues - particularly from anyone running an EAV4+ or a
+battery-powered model, since neither has been tested by the author.
 
 ## Not planned
 
@@ -87,6 +84,13 @@ connection with a protocol error. Handling that would mean framing the
 stream by hand instead of relying on a maintained library - trading a few
 log entries for a new class of bugs to debug alone. Reconnect and HTTP
 fallback cover the situation; sessions of more than 48 hours are normal.
+
+One such frame was caught in full on 22 November 2026, which is the best
+evidence this entry has: the library closed the session with `1002 (protocol
+error) invalid opcode` a second after a `control night` went out, the lock
+carried the command out anyway, and the reconnect had a working session back
+within seconds. What it cost was an acknowledgement, not an actuation - and
+two bugs on this side turned up in the process, both fixed.
 
 **Configurable timings.** Watchdog thresholds, ping interval, HTTP fallback
 interval and reconnect backoff are tuned against each other - the 600-second

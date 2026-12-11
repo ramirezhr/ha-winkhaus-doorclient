@@ -14,7 +14,7 @@ import pytest
 import websockets.exceptions
 from cryptography.hazmat.primitives.ciphers.aead import AESCCM
 
-from custom_components.winkhaus_doorclient.api import DoorClient
+from custom_components.winkhaus_doorclient.api import DeviceSilentError, DoorClient
 
 SERIAL = "WH_021C6920F1B188"
 SHARED_KEY = bytes(range(32))
@@ -318,6 +318,15 @@ class TestBrokenFrames:
 
         assert client.last_message_time > 0  # set once when the listener started
 
+    async def test_a_failure_that_carries_no_message_is_still_named(self, client, caplog):
+        """Most of what can go wrong here arrives bare. The one on 22.11.2026
+        logged `WS Decode Error:` and stopped at the colon, at the only moment
+        in seven weeks when the reason would have been worth having."""
+        with patch.object(client, "_format_states", side_effect=RuntimeError()):
+            await listen_to(client, [frame(client, {"XC_SUC": {"mode": "day"}}, 1)])
+
+        assert "WS Decode Error: RuntimeError" in caplog.text
+
 
 class TestBufferGuard:
     async def test_a_lost_final_fragment_does_not_fill_memory(self, client, caplog):
@@ -362,7 +371,14 @@ class TestReplyCorrelation:
 
     async def test_a_push_does_not_resolve_a_waiting_request(self, client):
         """The push carries state and mode, exactly like the answer to
-        getStates would, and still must not be mistaken for it."""
+        getStates would, and still must not be mistaken for it.
+
+        What settles the future here is the teardown at the end of the
+        session, not the push - so it ends as silence rather than carrying a
+        payload it was never the answer to. This used to assert that the
+        future was simply still pending, which was true only because a
+        request waiting on a dead socket was left to its own timeout.
+        """
         waiting = asyncio.get_running_loop().create_future()
         client._ws_reply = waiting
 
@@ -371,7 +387,7 @@ class TestReplyCorrelation:
             [frame(client, {"state": "closed", "mode": "day"}, 1, packet_type=1)],
         )
 
-        assert not waiting.done()
+        assert isinstance(waiting.exception(), DeviceSilentError)
         assert received == [
             [{"name": "state", "value": "closed"}, {"name": "mode", "value": "day"}]
         ]
@@ -402,6 +418,63 @@ class TestReplyCorrelation:
         )
 
         assert json.loads(waiting.result()) == {"XC_SUC": {"name": "Haustuer"}}
+
+
+class TestTeardownWithARequestInFlight:
+    """A request waiting on a socket that dies under it.
+
+    Measured on 22.11.2026: a `control night` went out, the lock answered
+    with bytes that were not a valid WebSocket frame, and the session ended
+    on it. Nothing failed the waiting request, so it sat out its full ten
+    seconds for an answer that could not arrive on a connection that no
+    longer existed - and the socket drop at the end of that wait then landed
+    on a session two reconnects younger than the one it meant.
+
+    The teardown clears the session, so it is also the only place that knows
+    the answer is never coming.
+    """
+
+    async def test_a_waiting_request_is_failed_when_the_session_ends(self, client):
+        waiting = asyncio.get_running_loop().create_future()
+        client._ws_reply = waiting
+
+        await listen_to(client, [frame(client, {"XC_SUC": {"mode": "day"}}, 1)])
+
+        assert waiting.done()
+        with pytest.raises(DeviceSilentError, match="socket closed"):
+            waiting.result()
+
+    async def test_the_failure_is_silence_and_not_a_transport_error(self, client):
+        """The frame reached the wire, so for a command it is unknown whether
+        the lock acted on it - which is what rules out a retry over HTTPS.
+        DeviceSilentError carries exactly that meaning and is what the command
+        path already screens for."""
+        waiting = asyncio.get_running_loop().create_future()
+        client._ws_reply = waiting
+
+        await listen_to(client, [frame(client, {"XC_SUC": {"mode": "day"}}, 1)])
+
+        assert isinstance(waiting.exception(), DeviceSilentError)
+
+    async def test_an_answered_request_is_left_as_it_is(self, client):
+        """The answer arrived before the socket went. Overwriting a settled
+        future would raise inside the teardown and lose a good reply."""
+        waiting = asyncio.get_running_loop().create_future()
+        client._ws_reply = waiting
+
+        await listen_to(
+            client,
+            [frame(client, {"XC_SUC": {"firmware": "1.6.2"}}, 1, packet_type=6)],
+        )
+
+        assert json.loads(waiting.result()) == {"XC_SUC": {"firmware": "1.6.2"}}
+
+    async def test_a_session_with_nothing_in_flight_ends_as_before(self, client):
+        client._ws_reply = None
+
+        await listen_to(client, [frame(client, {"XC_SUC": {"mode": "day"}}, 1)])
+
+        assert client.ws_connected is False
 
 
 class TestRejectionWording:

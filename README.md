@@ -238,7 +238,7 @@ The integration supports two operation modes:
 
 **Best for:** Real-time control and instant status updates
 
-*Called "Hybrid" up to 2.7.0. The name changed because the behaviour did: it really was a hybrid while the WebSocket carried the pushes and HTTPS did the polling. Since 3.0.0 everything travels over the socket and HTTP is only the fallback - which is what Home Assistant calls `local_push`. The stored option value is unchanged, so nothing needs reconfiguring.*
+*Called "Hybrid" up to 2.7.0. The name changed because the behaviour did: it really was a hybrid while the WebSocket carried the pushes and HTTPS did the polling. Since 3.0.0 everything travels over the socket and HTTPS is only the fallback - which is what Home Assistant calls `local_push`. The stored option value is unchanged, so nothing needs reconfiguring.*
 
 * ⚡ WebSocket primary: Commands in <0.5s
 * 🛡️ Scheduled backstop: Fetches every 600s, over the socket as well, and only when nothing else is coming through

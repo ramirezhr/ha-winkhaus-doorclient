@@ -1,12 +1,10 @@
-# Internal working notes - measurements, open points, handover.
-# Deliberately not published: these are the workbench, not the product.
-PROTOKOLL-BEFUNDE.md
-OFFENE-PUNKTE.md
-UEBERGABE-3.0.0.md
-UMBAU-*.md
+# Internal working notes - measurements, open points, handover, and the
+# files handed over during a session. Deliberately not published: this is
+# the workbench, not the product.
+Development/
 
-# Where files handed over during a session land.
-Claude outputs/
+# Safety net for a working note that lands in the root by accident.
+UMBAU-*.md
 
 # Patches and captures that pass through the worktree root.
 *.patch

@@ -150,6 +150,29 @@ def describe_device_error(err: Any, fallback: str) -> str:
     return fallback
 
 
+def describe_exception(err: BaseException) -> str:
+    """Name an exception even when it carries no message of its own.
+
+    `str(err)` is empty for a fair part of what this client has to report.
+    `asyncio.TimeoutError()` is raised bare, and so are several of the
+    aiohttp and websockets failures, so a log line that interpolates only the
+    exception ends after its colon and says nothing at all.
+
+    That is not hypothetical: on 22.11.2026 both places this is used did
+    exactly that, at the two moments the reason mattered. A frame the lock
+    sent in the middle of a command logged `WS Decode Error:` with nothing
+    behind it, and the request that died with the connection logged
+    `Network error:`. The class name was the one piece of information
+    available, and it was the one piece left out.
+
+    The class name can never be empty, so it always goes in; the message is
+    appended where there is one.
+    """
+    text = str(err)
+    name = type(err).__name__
+    return f"{name}: {text}" if text else name
+
+
 def create_legacy_ssl_context() -> ssl.SSLContext:
     """Build an SSL context the door controller will accept.
 
@@ -357,7 +380,7 @@ class DoorClient:
             # password from an unreachable device.
             raise
         except (aiohttp.ClientError, asyncio.TimeoutError) as err:
-            raise Exception(f"Network error: {err}") from err
+            raise Exception(f"Network error: {describe_exception(err)}") from err
 
         if "XC_ERR" in response_json:
             error_msg = describe_device_error(
@@ -466,8 +489,32 @@ class DoorClient:
         plain: bytes = AESCCM(self.shared_key, tag_length=16).decrypt(iv, frame[8:], None)
         return plain.decode('utf-8')
 
-    async def _drop_socket(self) -> None:
-        """Close the live socket so the monitor loop rebuilds the session."""
+    async def _drop_socket(self, ws: Any = None) -> None:
+        """Close a socket so the monitor loop rebuilds the session.
+
+        A caller that has been holding one particular socket passes it, and
+        then nothing is closed unless that socket is still the live one.
+        Without that check this closed whatever happened to be active, which
+        is not the same thing.
+
+        Measured on 22.11.2026: a `control night` went out, the lock answered
+        with bytes that were not a valid WebSocket frame, and the session died
+        of it. The request kept waiting, because nothing failed it, and its
+        timeout fired ten seconds later - by which time the monitor had
+        rebuilt the connection twice. The drop then closed connection #4,
+        three seconds old, healthy, and in no way involved. One glitch on the
+        wire cost two sessions instead of one.
+
+        Called without an argument it closes the live socket, which is what
+        every caller outside the request path means.
+        """
+        if ws is not None and ws is not self._active_ws:
+            _LOGGER.debug(
+                f"[{self.serial_number}] The socket to drop is not the live one "
+                f"any more; leaving the current session alone."
+            )
+            return
+
         ws = self._active_ws
         if ws is None:
             return
@@ -550,13 +597,21 @@ class DoorClient:
                 try:
                     async with asyncio.timeout(timeout):
                         raw = await reply
+                except DeviceSilentError:
+                    # The listener failed this future because the socket it
+                    # was waiting on closed under it. There is nothing to drop
+                    # - that session is already gone - and nothing left to
+                    # wait for. Passed on unchanged: the frame did go out, so
+                    # for a command the uncertainty is exactly a timeout's and
+                    # must not become a second actuation somewhere else.
+                    raise
                 except TimeoutError:
                     _LOGGER.warning(
                         f"[{self.serial_number}] No answer to {endpoint} within "
                         f"{timeout:.0f}s. Dropping the socket to resynchronise, "
                         f"because a late answer would be read as the next one."
                     )
-                    await self._drop_socket()
+                    await self._drop_socket(ws)
                     raise DeviceSilentError(
                         f"no answer to {endpoint} within {timeout:.0f}s"
                     ) from None
@@ -850,7 +905,10 @@ class DoorClient:
                             _LOGGER.debug(f"[WS FILTER] Unknown message ignored: {data}")
 
                 except Exception as e:
-                    _LOGGER.error(f"WS Decode Error: {e}")
+                    _LOGGER.error(
+                        f"[{self.serial_number}] WS Decode Error: "
+                        f"{describe_exception(e)}"
+                    )
 
         except websockets.exceptions.ConnectionClosed as e:
             _LOGGER.warning(f"WS Connection closed: {e}")
@@ -867,6 +925,23 @@ class DoorClient:
 
             # Do not carry a half-assembled message into the next session
             self._rx_buffers.clear()
+
+            # A request still waiting here will never be answered, because the
+            # socket it went out on no longer exists. Leaving it to its own
+            # timeout costs the caller the full ten seconds for an answer that
+            # cannot arrive, and the drop at the end of that wait then lands
+            # on whatever session has been built in the meantime.
+            #
+            # DeviceSilentError rather than a transport failure: the frame did
+            # reach the wire, so whether the lock acted on it is unknown, and
+            # for a command that uncertainty must not turn into a second
+            # actuation over HTTPS. The slot itself belongs to the waiter and
+            # is cleared by it.
+            waiting = self._ws_reply
+            if waiting is not None and not waiting.done():
+                waiting.set_exception(
+                    DeviceSilentError("the socket closed before the lock answered")
+                )
 
             # The device restarts its counter on every handshake, so a stale
             # value here would reject every message of the next session.

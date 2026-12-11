@@ -201,13 +201,16 @@ class TestRequest:
     async def test_network_failure_is_wrapped(self):
         session = failing(aiohttp.ClientConnectionError("no route"))
 
-        with pytest.raises(Exception, match="Network error"):
+        with pytest.raises(Exception, match="ClientConnectionError: no route"):
             await client_with(session)._request("/api/v1/getStates")
 
     async def test_a_timeout_is_wrapped(self):
+        """A bare TimeoutError carries no message at all, so its class is the
+        only thing that can name it - and that used to be the part left out,
+        which produced a log line ending after the colon."""
         session = failing(asyncio.TimeoutError())
 
-        with pytest.raises(Exception, match="Network error"):
+        with pytest.raises(Exception, match="Network error: TimeoutError"):
             await client_with(session)._request("/api/v1/getStates")
 
     async def test_an_http_status_error_keeps_its_status(self):
@@ -281,10 +284,13 @@ class TestSslContext:
 class TestDeviceErrorWording:
     """What the caller is told when the lock refuses a request.
 
-    Two firmware generations word a refusal differently: 1.0.31 fills
-    "text", 1.6.2 fills "code". Reading "text" alone turned a stated reason
-    into "Unknown API error" on the newer firmware - and the single XC_ERR
-    seen in seven weeks of operation arrived without any text at all.
+    An XC_ERR carries two optional fields with different jobs - "code" for
+    the category, "text" for the detail - and either can arrive alone,
+    measured in both directions: getLogs without ?type= answers with a bare
+    "code", and a lock whose external API is switched off answers with a
+    bare "text". Reading "text" alone therefore turned a stated reason into
+    "Unknown API error" - and the single XC_ERR seen in seven weeks of
+    operation arrived that way.
     """
 
     async def test_the_code_is_used_when_there_is_no_text(self):

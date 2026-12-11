@@ -11,7 +11,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESCCM
 
-from custom_components.winkhaus_doorclient.api import DeviceRefusedError, DoorClient
+from custom_components.winkhaus_doorclient.api import (
+    DeviceRefusedError,
+    DeviceSilentError,
+    DoorClient,
+)
 
 API = "custom_components.winkhaus_doorclient.api"
 SERIAL = "WH_021C6920F1B188"
@@ -152,6 +156,50 @@ class TestWsRequest:
             await connected.async_ws_request("/api/v1/getParams", timeout=0.01)
 
         connected._active_ws.close.assert_awaited_once()
+
+    async def test_a_timeout_leaves_a_socket_it_never_used_alone(self, connected):
+        """The request goes out on A, A dies, the monitor builds B, and only
+        then does the timeout fire. The drop has to find its own socket gone
+        and keep its hands off B.
+
+        Measured on 22.11.2026, where it did not: the request's socket had
+        already died of a framing error and been replaced twice, and the drop
+        closed a three-second-old healthy connection. One glitch on the wire
+        cost two sessions.
+        """
+        dead = connected._active_ws
+        fresh = AsyncMock()
+
+        async def dies_and_is_replaced(_frame):
+            # No answer, and the session is rebuilt while the request waits.
+            connected._active_ws = fresh
+
+        dead.send.side_effect = dies_and_is_replaced
+
+        with pytest.raises(TimeoutError):
+            await connected.async_ws_request("/api/v1/getParams", timeout=0.01)
+
+        fresh.close.assert_not_awaited()
+        assert connected._active_ws is fresh
+
+    async def test_a_request_whose_socket_dies_hears_about_it_at_once(self, connected):
+        """What the listener's teardown now does to a waiting request, seen
+        from the caller: the failure arrives when the session ends rather than
+        when the request timeout runs out, and there is nothing left to drop."""
+        async def the_session_ends(_frame):
+            waiting = connected._ws_reply
+            if waiting is not None and not waiting.done():
+                waiting.set_exception(
+                    DeviceSilentError("the socket closed before the lock answered")
+                )
+
+        connected._active_ws.send.side_effect = the_session_ends
+
+        with pytest.raises(DeviceSilentError, match="socket closed"):
+            # Thirty seconds it must not spend: the answer is already ruled out.
+            await connected.async_ws_request("/api/v1/getParams", timeout=30)
+
+        connected._active_ws.close.assert_not_awaited()
 
     async def test_a_closed_socket_is_not_attempted(self, connected):
         connected.ws_connected = False
@@ -311,6 +359,16 @@ class TestRequestEdges:
         connected._active_ws = None
 
         await connected._drop_socket()
+
+    async def test_dropping_a_socket_that_is_no_longer_live_closes_nothing(self, connected):
+        """Named explicitly, because the alternative is not "nothing happens"
+        but "the current session is closed instead"."""
+        stale = AsyncMock()
+
+        await connected._drop_socket(stale)
+
+        stale.close.assert_not_awaited()
+        connected._active_ws.close.assert_not_awaited()
 
 
 class TestReadsOverTheWebSocket:
