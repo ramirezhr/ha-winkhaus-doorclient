@@ -1,0 +1,22 @@
+# Internal working notes - measurements, open points, handover, and the
+# files handed over during a session. Deliberately not published: this is
+# the workbench, not the product.
+Development/
+
+# Safety net for a working note that lands in the root by accident.
+UMBAU-*.md
+
+# Patches and captures that pass through the worktree root.
+*.patch
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.coverage
+coverage.xml
+htmlcov/
+.venv/
+venv/
